@@ -1,0 +1,23 @@
+name = "jmrl-new-arrivals"
+main = "src/index.py"
+compatibility_date = "2024-01-01"
+compatibility_flags = ["python_workers"]
+
+[build]
+command = ""
+
+# Python Worker configuration
+[env.production]
+compatibility_date = "2024-01-01"
+
+# D1 Database binding
+# TODO: Replace <database-id> with the actual database ID after running:
+#   wrangler d1 create jmrl-new-arrivals-db
+[[d1_databases]]
+binding = "DB"
+database_name = "jmrl-new-arrivals-db"
+database_id = "e813d15a-19c8-49ef-bd52-a96d508dadce"
+
+# Monthly cron trigger (1st of each month at 5:15 AM UTC / 12:15 AM EST)
+[triggers]
+crons = ["15 5 1 * *"]

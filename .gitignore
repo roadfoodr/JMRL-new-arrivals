@@ -127,3 +127,12 @@ Desktop.ini
 
 ### Local project files ###
 plans/
+docs/
+
+### Cloudflare Workers ###
+.wrangler/
+node_modules/
+.dev.vars
+
+### Cursor ###
+.cursorindexingignore
