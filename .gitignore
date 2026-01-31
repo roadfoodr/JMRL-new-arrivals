@@ -1,0 +1,129 @@
+### Python ###
+
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+pip-wheel-metadata/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+.virtualenv/
+
+# PyInstaller
+*.manifest
+*.spec
+
+# Unit test / coverage reports
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.pytest_cache/
+pytest_cache/
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# pyenv
+.python-version
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# mypy
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# Pyre type checker
+.pyre/
+
+# Logs
+*.log
+
+
+### Editor / IDE / AI tooling ###
+
+# VS Code
+.vscode/
+*.code-workspace
+
+# JetBrains
+.idea/
+*.iml
+
+# Cursor (derived state)
+.cursor/
+# .cursorrules
+# .cursorindexingignore
+# .cursorignore
+
+# Claude tooling (state/history)
+.claude/
+# CLAUDE.md
+# RULES.md
+# RULE.md
+
+# SpecStory (generated artifacts)
+.specstory/
+
+# Vector / LLM caches
+.embeddings/
+.chroma/
+.vector_cache/
+.rag/
+.llm_cache/
+.prompt_cache/
+
+
+### macOS ###
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+
+### Windows ###
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+
+### Local project files ###
+plans/
