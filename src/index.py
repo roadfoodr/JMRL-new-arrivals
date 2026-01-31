@@ -1,0 +1,251 @@
+from workers import handler
+from js import fetch
+from datetime import datetime
+import re
+import asyncio
+
+# =============================================================================
+# Configuration
+# =============================================================================
+
+LIST_PAGE_URLS = [
+    "https://www.jmrl.org/new-and-featured-book-lists?genre=adultfiction&days=30",
+    "https://www.jmrl.org/new-and-featured-book-lists?genre=adultnonfiction&days=30",
+    "https://www.jmrl.org/new-and-featured-book-lists?genre=teenfiction&days=30",
+    "https://www.jmrl.org/new-and-featured-book-lists?genre=teennonfiction&days=30",
+    "https://www.jmrl.org/new-and-featured-book-lists?genre=kidsfiction&days=30",
+    "https://www.jmrl.org/new-and-featured-book-lists?genre=kidsnonfiction&days=30",
+    "https://www.jmrl.org/new-and-featured-book-lists?genre=biographies&days=30",
+    "https://www.jmrl.org/new-and-featured-book-lists?genre=adultmystery&days=30",
+    "https://www.jmrl.org/new-and-featured-book-lists?genre=adultsff&days=60",
+    "https://www.jmrl.org/new-and-featured-book-lists?genre=adultwestern&days=180",
+]
+
+# Rate limiting configuration
+BATCH_SIZE = 3
+BATCH_DELAY_SECONDS = 1.0
+
+# =============================================================================
+# Helper Functions
+# =============================================================================
+
+def extract_book_id(url: str) -> str | None:
+    """Extract numeric book ID from a JMRL record URL.
+
+    Args:
+        url: URL like https://hestia.jmrl.org/findit/Record/1324053
+
+    Returns:
+        The book ID as a string (e.g., "1324053"), or None if not found.
+    """
+    match = re.search(r'/Record/(\d+)', url)
+    return match.group(1) if match else None
+
+
+def extract_genre(source_url: str) -> str | None:
+    """Extract genre from a JMRL list page URL.
+
+    Args:
+        source_url: URL like https://www.jmrl.org/new-and-featured-book-lists?genre=adultfiction&days=30
+
+    Returns:
+        The genre as a string (e.g., "adultfiction"), or None if not found.
+    """
+    match = re.search(r'[?&]genre=([^&]+)', source_url)
+    return match.group(1) if match else None
+
+
+def parse_list_page(html: str, source_url: str) -> list[dict]:
+    """Parse a JMRL list page HTML and extract book metadata.
+    
+    Args:
+        html: Raw HTML content of the list page.
+        source_url: The URL of the list page (for tracking source).
+        
+    Returns:
+        List of book dictionaries with metadata.
+    """
+    books = []
+    
+    # Find all booklistitem blocks
+    booklistitem_pattern = r'<blockquote class="media booklistitem">(.*?)</blockquote>'
+    blocks = re.findall(booklistitem_pattern, html, re.DOTALL)
+    
+    # Extract genre from source_url once for this page
+    genre = extract_genre(source_url)
+
+    for block in blocks:
+        book = {"source_url": source_url, "genre": genre}
+        
+        # Extract book URL from btn-primary link
+        url_pattern = r'<a[^>]*href="(https://hestia\.jmrl\.org/findit/Record/\d+)"[^>]*class="btn btn-primary"'
+        # Also try reversed attribute order
+        url_pattern_alt = r'<a[^>]*class="btn btn-primary"[^>]*href="(https://hestia\.jmrl\.org/findit/Record/\d+)"'
+        
+        url_match = re.search(url_pattern, block) or re.search(url_pattern_alt, block)
+        if not url_match:
+            # Try a more permissive pattern - just find the Record URL
+            url_pattern_simple = r'href="(https://hestia\.jmrl\.org/findit/Record/\d+)"'
+            url_match = re.search(url_pattern_simple, block)
+        
+        if url_match:
+            base_url = url_match.group(1)
+            book["book_url"] = f"{base_url}/Description"
+            book["book_id"] = extract_book_id(base_url)
+        else:
+            # Skip this block if we can't find a URL
+            continue
+        
+        # Extract cover image URL
+        cover_pattern = r'<img[^>]*src="(https://hestia\.jmrl\.org/findit/Cover/Show[^"]+)"'
+        cover_match = re.search(cover_pattern, block)
+        if cover_match:
+            # Unescape HTML entities in the URL
+            cover_url = cover_match.group(1).replace("&amp;", "&")
+            book["cover_image_url"] = cover_url
+        else:
+            book["cover_image_url"] = None
+        
+        # Extract title (text before <br> in h3)
+        title_pattern = r'<h3[^>]*class="media-heading"[^>]*>(.*?)<br'
+        title_match = re.search(title_pattern, block, re.DOTALL | re.IGNORECASE)
+        if title_match:
+            # Clean up the title - remove HTML tags and extra whitespace
+            title = re.sub(r'<[^>]+>', '', title_match.group(1))
+            title = ' '.join(title.split()).strip()
+            book["title"] = title
+        else:
+            book["title"] = None
+        
+        # Extract author (text inside <small> tag)
+        author_pattern = r'<small>\s*(.*?)\s*</small>'
+        author_match = re.search(author_pattern, block, re.DOTALL)
+        if author_match:
+            # Clean up the author - remove HTML tags and extra whitespace
+            author = re.sub(r'<[^>]+>', '', author_match.group(1))
+            author = ' '.join(author.split()).strip()
+            book["author"] = author
+        else:
+            book["author"] = None
+        
+        # Only add if we have a valid book_id
+        if book.get("book_id"):
+            books.append(book)
+    
+    return books
+
+
+async def fetch_with_retry(url: str, retries: int = 2) -> str | None:
+    """Fetch a URL with retry logic.
+    
+    Args:
+        url: The URL to fetch.
+        retries: Number of retry attempts on failure.
+        
+    Returns:
+        HTML content as string, or None if all attempts failed.
+    """
+    for attempt in range(retries + 1):
+        try:
+            response = await fetch(url)
+            if response.status == 200:
+                html = await response.text()
+                return html
+            else:
+                print(f"[WARNING] HTTP {response.status} for {url} (attempt {attempt + 1}/{retries + 1})")
+        except Exception as e:
+            print(f"[WARNING] Fetch error for {url}: {e} (attempt {attempt + 1}/{retries + 1})")
+        
+        # Wait before retry (if not the last attempt)
+        if attempt < retries:
+            await asyncio.sleep(0.5)
+    
+    return None
+
+
+async def fetch_list_pages() -> tuple[dict[str, dict], list[str]]:
+    """Fetch all list pages and extract book metadata.
+    
+    Returns:
+        Tuple of:
+        - books: Dictionary keyed by book_id with book metadata (deduplicated)
+        - errors: List of error messages for failed pages
+    """
+    books = {}
+    errors = []
+    total_extracted = 0
+    pages_succeeded = 0
+    
+    # Fetch pages in batches with delays
+    for i in range(0, len(LIST_PAGE_URLS), BATCH_SIZE):
+        batch_urls = LIST_PAGE_URLS[i:i + BATCH_SIZE]
+        batch_num = (i // BATCH_SIZE) + 1
+        total_batches = (len(LIST_PAGE_URLS) + BATCH_SIZE - 1) // BATCH_SIZE
+        
+        print(f"[STAGE 3] Fetching batch {batch_num}/{total_batches}...")
+        
+        # Fetch batch concurrently
+        fetch_tasks = [fetch_with_retry(url) for url in batch_urls]
+        results = await asyncio.gather(*fetch_tasks)
+        
+        # Process results
+        for url, html in zip(batch_urls, results):
+            if html:
+                page_books = parse_list_page(html, url)
+                pages_succeeded += 1
+                total_extracted += len(page_books)
+                
+                # Add to dictionary (deduplicates by book_id)
+                for book in page_books:
+                    book_id = book["book_id"]
+                    if book_id not in books:
+                        books[book_id] = book
+                
+                print(f"[STAGE 3] Parsed {len(page_books)} books from {url.split('genre=')[1].split('&')[0]}")
+            else:
+                error_msg = f"Failed to fetch: {url}"
+                errors.append(error_msg)
+                print(f"[ERROR] {error_msg}")
+        
+        # Delay before next batch (if not the last batch)
+        if i + BATCH_SIZE < len(LIST_PAGE_URLS):
+            await asyncio.sleep(BATCH_DELAY_SECONDS)
+    
+    print(f"[STAGE 3] Summary: {pages_succeeded}/{len(LIST_PAGE_URLS)} pages fetched, "
+          f"{total_extracted} books extracted, {len(books)} unique after deduplication")
+    
+    return books, errors
+
+
+# =============================================================================
+# Main Handler
+# =============================================================================
+
+@handler
+async def on_scheduled(event, env, ctx):
+    """
+    Scheduled handler that runs monthly via cron trigger.
+    Computes the current run_month and logs execution details.
+    """
+    # Compute current month in YYYY-MM format (UTC)
+    now = datetime.utcnow()
+    run_month = now.strftime("%Y-%m")
+
+    print(f"[START] Monthly scrape job triggered for {run_month}")
+    print(f"[INFO] Timestamp: {now.isoformat()}Z")
+    print(f"[INFO] Database binding available: {'DB' in dir(env)}")
+
+    # Stage 3: Fetch and parse list pages
+    print(f"[STAGE 3] Starting: Fetching {len(LIST_PAGE_URLS)} list pages...")
+    books, errors = await fetch_list_pages()
+
+    print(f"[STAGE 3] Complete: {len(books)} unique books extracted")
+    if errors:
+        print(f"[WARNING] {len(errors)} pages failed:")
+        for error in errors:
+            print(f"  - {error}")
+
+    # TODO: Stage 4 - Fetch and parse book detail pages
+    # TODO: Stage 5 - Persist snapshot to D1
+
+    print(f"[COMPLETE] Job finished for {run_month}")
