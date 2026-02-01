@@ -285,17 +285,19 @@ async def fetch_detail_pages(books: dict[str, dict]) -> tuple[dict[str, dict], l
         results = await asyncio.gather(*fetch_tasks)
         
         # Process results
-        for (book_id, book), html in zip(batch, results):
-            if html:
-                detail_data = parse_detail_page(html, book_id)
+        for (book_id, book), marcxml in zip(batch, results):
+            if marcxml:
+                detail_data = parse_detail_page(marcxml, book_id)
                 book["summary"] = detail_data["summary"]
                 book["isbn"] = detail_data["isbn"]
+                book["marcxml"] = marcxml
                 pages_succeeded += 1
             else:
                 error_msg = f"Failed to fetch detail for book_id: {book_id}"
                 errors.append(error_msg)
                 book["summary"] = None
                 book["isbn"] = None
+                book["marcxml"] = None
         
         # Delay before next batch (if not the last batch)
         if i + DETAIL_BATCH_SIZE < len(book_items):
