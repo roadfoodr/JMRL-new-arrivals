@@ -25,6 +25,10 @@ LIST_PAGE_URLS = [
 BATCH_SIZE = 3
 BATCH_DELAY_SECONDS = 1.0
 
+# Detail page fetching configuration
+DETAIL_BATCH_SIZE = 10
+DETAIL_BATCH_DELAY = 1.5
+
 # =============================================================================
 # Helper Functions
 # =============================================================================
@@ -135,6 +139,46 @@ def parse_list_page(html: str, source_url: str) -> list[dict]:
     return books
 
 
+def parse_detail_page(html: str, book_id: str) -> dict:
+    """Parse detail page HTML to extract summary and ISBN.
+    
+    Args:
+        html: Raw HTML content of the detail page.
+        book_id: The book ID (for logging purposes).
+        
+    Returns:
+        Dictionary with 'summary' and 'isbn' keys (values may be None).
+    """
+    result = {"summary": None, "isbn": None}
+    
+    # Extract summary from table row
+    summary_pattern = r'<th>Summary:</th>\s*<td>(.*?)</td>'
+    match = re.search(summary_pattern, html, re.DOTALL | re.IGNORECASE)
+    if match:
+        summary = match.group(1)
+        # Remove trailing "--<br>" and HTML tags
+        summary = re.sub(r'--<br>.*$', '', summary, flags=re.IGNORECASE | re.DOTALL)
+        summary = re.sub(r'<[^>]+>', '', summary)
+        # Normalize whitespace and unescape HTML entities
+        summary = ' '.join(summary.split()).strip()
+        summary = summary.replace('&quot;', '"').replace('&#039;', "'").replace('&amp;', '&')
+        result["summary"] = summary if summary else None
+    
+    # Extract ISBN from table row
+    isbn_pattern = r'<th>ISBN:</th>\s*<td>(.*?)</td>'
+    match = re.search(isbn_pattern, html, re.DOTALL | re.IGNORECASE)
+    if match:
+        isbn_text = match.group(1)
+        # Extract all numeric ISBNs (10 or 13 digits)
+        isbns = re.findall(r'\d{10,13}', isbn_text)
+        # Prefer ISBN-13 (13 digits) over ISBN-10
+        isbn = next((i for i in isbns if len(i) == 13), 
+                    next(iter(isbns), None))
+        result["isbn"] = isbn
+    
+    return result
+
+
 async def fetch_with_retry(url: str, retries: int = 2) -> str | None:
     """Fetch a URL with retry logic.
     
@@ -217,6 +261,58 @@ async def fetch_list_pages() -> tuple[dict[str, dict], list[str]]:
     return books, errors
 
 
+async def fetch_detail_pages(books: dict[str, dict]) -> tuple[dict[str, dict], list[str]]:
+    """Fetch detail pages for all books and extract summary/ISBN.
+    
+    Args:
+        books: Dictionary of books from Stage 3.
+        
+    Returns:
+        Tuple of (enriched_books, errors)
+    """
+    errors = []
+    pages_succeeded = 0
+    book_items = list(books.items())
+    
+    # Process in batches
+    for i in range(0, len(book_items), DETAIL_BATCH_SIZE):
+        batch = book_items[i:i + DETAIL_BATCH_SIZE]
+        batch_num = (i // DETAIL_BATCH_SIZE) + 1
+        total_batches = (len(book_items) + DETAIL_BATCH_SIZE - 1) // DETAIL_BATCH_SIZE
+        
+        print(f"[STAGE 4] Fetching detail batch {batch_num}/{total_batches}...")
+        
+        # Fetch batch concurrently
+        fetch_tasks = [fetch_with_retry(book["book_url"]) for _, book in batch]
+        results = await asyncio.gather(*fetch_tasks)
+        
+        # Process results
+        for (book_id, book), html in zip(batch, results):
+            if html:
+                detail_data = parse_detail_page(html, book_id)
+                book["summary"] = detail_data["summary"]
+                book["isbn"] = detail_data["isbn"]
+                pages_succeeded += 1
+            else:
+                error_msg = f"Failed to fetch detail for book_id: {book_id}"
+                errors.append(error_msg)
+                book["summary"] = None
+                book["isbn"] = None
+        
+        # Delay before next batch (if not the last batch)
+        if i + DETAIL_BATCH_SIZE < len(book_items):
+            await asyncio.sleep(DETAIL_BATCH_DELAY)
+    
+    # Count extraction success
+    with_summary = sum(1 for b in books.values() if b.get("summary"))
+    with_isbn = sum(1 for b in books.values() if b.get("isbn"))
+    
+    print(f"[STAGE 4] Summary: {pages_succeeded}/{len(books)} pages fetched, "
+          f"{with_summary} with summary, {with_isbn} with ISBN")
+    
+    return books, errors
+
+
 # =============================================================================
 # Main Handler
 # =============================================================================
@@ -225,7 +321,7 @@ async def fetch_list_pages() -> tuple[dict[str, dict], list[str]]:
 async def on_scheduled(event, env, ctx):
     """
     Scheduled handler that runs monthly via cron trigger.
-    Computes the current run_month and logs execution details.
+    Fetches list pages, extracts book metadata, and fetches detail pages.
     """
     # Compute current month in YYYY-MM format (UTC)
     now = datetime.utcnow()
@@ -237,15 +333,33 @@ async def on_scheduled(event, env, ctx):
 
     # Stage 3: Fetch and parse list pages
     print(f"[STAGE 3] Starting: Fetching {len(LIST_PAGE_URLS)} list pages...")
-    books, errors = await fetch_list_pages()
+    books, stage3_errors = await fetch_list_pages()
 
     print(f"[STAGE 3] Complete: {len(books)} unique books extracted")
-    if errors:
-        print(f"[WARNING] {len(errors)} pages failed:")
-        for error in errors:
+    if stage3_errors:
+        print(f"[WARNING] {len(stage3_errors)} pages failed:")
+        for error in stage3_errors:
             print(f"  - {error}")
 
-    # TODO: Stage 4 - Fetch and parse book detail pages
+    # Stage 4: Fetch and parse book detail pages
+    stage4_errors = []
+    if books:
+        print(f"[STAGE 4] Starting: Fetching detail pages for {len(books)} books...")
+        books, stage4_errors = await fetch_detail_pages(books)
+
+        # Count extraction success
+        with_summary = sum(1 for b in books.values() if b.get("summary"))
+        with_isbn = sum(1 for b in books.values() if b.get("isbn"))
+        print(f"[STAGE 4] Complete: {with_summary} with summary, {with_isbn} with ISBN")
+
+        if stage4_errors:
+            print(f"[WARNING] {len(stage4_errors)} detail pages failed")
+    else:
+        print(f"[STAGE 4] Skipped: No books to fetch")
+
+    # Combine errors for Stage 5
+    all_errors = stage3_errors + stage4_errors
+
     # TODO: Stage 5 - Persist snapshot to D1
 
     print(f"[COMPLETE] Job finished for {run_month}")
