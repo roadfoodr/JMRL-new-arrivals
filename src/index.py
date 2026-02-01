@@ -367,7 +367,7 @@ async def update_run_status(env, run_month: str, status: str, errors: list[str])
 
 
 async def persist_books(env, run_month: str, ingested_at: str, books: dict[str, dict]) -> int:
-    """Persist all books to snapshot_books table using batch upsert.
+    """Persist new books to snapshot_books table (first occurrence only).
 
     Args:
         env: Worker environment with DB binding.
@@ -376,30 +376,20 @@ async def persist_books(env, run_month: str, ingested_at: str, books: dict[str, 
         books: Dictionary of books keyed by book_id.
 
     Returns:
-        Total count of books persisted.
+        Total count of books attempted (may include duplicates that were ignored).
     """
     if not books:
         print("[DB] No books to persist")
         return 0
 
-    # SQL for batch upsert
-    upsert_sql = """
+    # SQL for insert (ignore duplicates - keep first occurrence only)
+    insert_sql = """
         INSERT INTO snapshot_books (
-            run_month, book_id, book_url, source_url, genre,
+            book_id, run_month, book_url, source_url, genre,
             book_title, book_author, book_summary, isbn,
             cover_image_url, marcxml, ingested_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (run_month, book_id) DO UPDATE SET
-            book_url = excluded.book_url,
-            source_url = excluded.source_url,
-            genre = excluded.genre,
-            book_title = excluded.book_title,
-            book_author = excluded.book_author,
-            book_summary = excluded.book_summary,
-            isbn = excluded.isbn,
-            cover_image_url = excluded.cover_image_url,
-            marcxml = excluded.marcxml,
-            ingested_at = excluded.ingested_at
+        ON CONFLICT (book_id) DO NOTHING
     """
 
     # Split books into batches of 100 (D1 limit)
@@ -419,9 +409,9 @@ async def persist_books(env, run_month: str, ingested_at: str, books: dict[str, 
         try:
             for book_id, book in batch:
                 # Convert None to empty string for D1 compatibility
-                stmt = env.DB.prepare(upsert_sql).bind(
-                    run_month,
+                stmt = env.DB.prepare(insert_sql).bind(
                     book_id,
+                    run_month,
                     book.get("book_url") or "",
                     book.get("source_url") or "",
                     book.get("genre") or "",
