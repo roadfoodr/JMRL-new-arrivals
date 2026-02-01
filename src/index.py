@@ -94,7 +94,7 @@ def parse_list_page(html: str, source_url: str) -> list[dict]:
         
         if url_match:
             base_url = url_match.group(1)
-            book["book_url"] = f"{base_url}/Description"
+            book["book_url"] = f"{base_url}/Export?style=MARCXML"
             book["book_id"] = extract_book_id(base_url)
         else:
             # Skip this block if we can't find a URL
@@ -139,43 +139,41 @@ def parse_list_page(html: str, source_url: str) -> list[dict]:
     return books
 
 
-def parse_detail_page(html: str, book_id: str) -> dict:
-    """Parse detail page HTML to extract summary and ISBN.
-    
+def parse_detail_page(marcxml: str, book_id: str) -> dict:
+    """Parse MARCXML to extract summary and ISBN.
+
     Args:
-        html: Raw HTML content of the detail page.
+        marcxml: Raw MARCXML content from /Export?style=MARCXML.
         book_id: The book ID (for logging purposes).
-        
+
     Returns:
         Dictionary with 'summary' and 'isbn' keys (values may be None).
     """
     result = {"summary": None, "isbn": None}
-    
-    # Extract summary from table row
-    summary_pattern = r'<th>Summary:</th>\s*<td>(.*?)</td>'
-    match = re.search(summary_pattern, html, re.DOTALL | re.IGNORECASE)
+
+    # Extract summary from MARC field 520, subfield 'a'
+    summary_pattern = r'<datafield tag="520"[^>]*>.*?<subfield code="a">([^<]+)</subfield>'
+    match = re.search(summary_pattern, marcxml, re.DOTALL)
     if match:
         summary = match.group(1)
-        # Remove trailing "--<br>" and HTML tags
-        summary = re.sub(r'--<br>.*$', '', summary, flags=re.IGNORECASE | re.DOTALL)
-        summary = re.sub(r'<[^>]+>', '', summary)
-        # Normalize whitespace and unescape HTML entities
-        summary = ' '.join(summary.split()).strip()
-        summary = summary.replace('&quot;', '"').replace('&#039;', "'").replace('&amp;', '&')
+        # Unescape XML entities
+        summary = summary.replace('&quot;', '"').replace('&apos;', "'")
+        summary = summary.replace('&lt;', '<').replace('&gt;', '>').replace('&amp;', '&')
+        # Remove trailing "--" and source attribution
+        summary = re.sub(r'--\s*$', '', summary).strip()
+        # Normalize whitespace
+        summary = ' '.join(summary.split())
         result["summary"] = summary if summary else None
-    
-    # Extract ISBN from table row
-    isbn_pattern = r'<th>ISBN:</th>\s*<td>(.*?)</td>'
-    match = re.search(isbn_pattern, html, re.DOTALL | re.IGNORECASE)
-    if match:
-        isbn_text = match.group(1)
-        # Extract all numeric ISBNs (10 or 13 digits)
-        isbns = re.findall(r'\d{10,13}', isbn_text)
-        # Prefer ISBN-13 (13 digits) over ISBN-10
-        isbn = next((i for i in isbns if len(i) == 13), 
-                    next(iter(isbns), None))
-        result["isbn"] = isbn
-    
+
+    # Extract ISBN from MARC field 020, subfield 'a' (prefer 13-digit)
+    isbn_pattern = r'<datafield tag="020"[^>]*>.*?<subfield code="a">(\d+)'
+    matches = re.findall(isbn_pattern, marcxml, re.DOTALL)
+    if matches:
+        # Prefer 13-digit ISBN, fallback to 10-digit
+        isbn_13 = next((isbn for isbn in matches if len(isbn) == 13), None)
+        isbn_10 = next((isbn for isbn in matches if len(isbn) == 10), None)
+        result["isbn"] = isbn_13 or isbn_10
+
     return result
 
 
