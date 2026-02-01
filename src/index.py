@@ -1,8 +1,9 @@
 from workers import handler
 from js import fetch
-from datetime import datetime
+from datetime import datetime, timezone
 import re
 import asyncio
+import json
 
 # =============================================================================
 # Configuration
@@ -314,6 +315,136 @@ async def fetch_detail_pages(books: dict[str, dict]) -> tuple[dict[str, dict], l
 
 
 # =============================================================================
+# Stage 5: Database Persistence
+# =============================================================================
+
+async def insert_run_start(env, run_month: str) -> None:
+    """Insert a new row into runs table to mark the beginning of execution.
+
+    Args:
+        env: Worker environment with DB binding.
+        run_month: Current month in YYYY-MM format.
+    """
+    started_at = datetime.now(timezone.utc).isoformat()
+
+    sql = """
+        INSERT OR REPLACE INTO runs (run_month, started_at, status, finished_at, error)
+        VALUES (?, ?, 'started', NULL, NULL)
+    """
+
+    try:
+        await env.DB.prepare(sql).bind(run_month, started_at).run()
+        print(f"[DB] Run started for {run_month}")
+    except Exception as e:
+        print(f"[ERROR] Failed to insert run start: {e}")
+        raise
+
+
+async def update_run_status(env, run_month: str, status: str, errors: list[str]) -> None:
+    """Update the runs table row with final status.
+
+    Args:
+        env: Worker environment with DB binding.
+        run_month: Current month in YYYY-MM format.
+        status: 'success' or 'error'.
+        errors: List of error messages (empty for success).
+    """
+    finished_at = datetime.now(timezone.utc).isoformat()
+    error_json = json.dumps(errors) if errors else ""
+
+    sql = """
+        UPDATE runs
+        SET status = ?, finished_at = ?, error = ?
+        WHERE run_month = ?
+    """
+
+    try:
+        await env.DB.prepare(sql).bind(status, finished_at, error_json, run_month).run()
+        print(f"[DB] Run completed with status: {status}")
+    except Exception as e:
+        print(f"[ERROR] Failed to update run status: {e}")
+        raise
+
+
+async def persist_books(env, run_month: str, ingested_at: str, books: dict[str, dict]) -> int:
+    """Persist all books to snapshot_books table using batch upsert.
+
+    Args:
+        env: Worker environment with DB binding.
+        run_month: Current month in YYYY-MM format.
+        ingested_at: UTC timestamp for ingestion.
+        books: Dictionary of books keyed by book_id.
+
+    Returns:
+        Total count of books persisted.
+    """
+    if not books:
+        print("[DB] No books to persist")
+        return 0
+
+    # SQL for batch upsert
+    upsert_sql = """
+        INSERT INTO snapshot_books (
+            run_month, book_id, book_url, source_url, genre,
+            book_title, book_author, book_summary, isbn,
+            cover_image_url, marcxml, ingested_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (run_month, book_id) DO UPDATE SET
+            book_url = excluded.book_url,
+            source_url = excluded.source_url,
+            genre = excluded.genre,
+            book_title = excluded.book_title,
+            book_author = excluded.book_author,
+            book_summary = excluded.book_summary,
+            isbn = excluded.isbn,
+            cover_image_url = excluded.cover_image_url,
+            marcxml = excluded.marcxml,
+            ingested_at = excluded.ingested_at
+    """
+
+    # Split books into batches of 100 (D1 limit)
+    book_list = list(books.items())
+    batch_size = 100
+    total_batches = (len(book_list) + batch_size - 1) // batch_size
+
+    print(f"[STAGE 5] Persisting {len(books)} books in {total_batches} batch(es)...")
+
+    for i in range(0, len(book_list), batch_size):
+        batch = book_list[i:i + batch_size]
+        batch_num = (i // batch_size) + 1
+
+        # Execute batch using individual prepared statements
+        # Note: D1 Python API doesn't support batch() with dictionaries,
+        # so we need to execute statements individually
+        try:
+            for book_id, book in batch:
+                # Convert None to empty string for D1 compatibility
+                stmt = env.DB.prepare(upsert_sql).bind(
+                    run_month,
+                    book_id,
+                    book.get("book_url") or "",
+                    book.get("source_url") or "",
+                    book.get("genre") or "",
+                    book.get("title") or "",
+                    book.get("author") or "",
+                    book.get("summary") or "",
+                    book.get("isbn") or "",
+                    book.get("cover_image_url") or "",
+                    book.get("marcxml") or "",
+                    ingested_at
+                )
+                await stmt.run()
+
+            print(f"[DB] Batch {batch_num}/{total_batches}: Inserted {len(batch)} books")
+        except Exception as e:
+            print(f"[ERROR] Batch {batch_num} failed: {e}")
+            raise
+
+    print(f"[STAGE 5] Successfully persisted {len(books)} books to D1")
+    return len(books)
+
+
+# =============================================================================
 # Main Handler
 # =============================================================================
 
@@ -321,45 +452,76 @@ async def fetch_detail_pages(books: dict[str, dict]) -> tuple[dict[str, dict], l
 async def on_scheduled(event, env, ctx):
     """
     Scheduled handler that runs monthly via cron trigger.
-    Fetches list pages, extracts book metadata, and fetches detail pages.
+    Fetches list pages, extracts book metadata, fetches detail pages, and persists to D1.
     """
-    # Compute current month in YYYY-MM format (UTC)
-    now = datetime.utcnow()
-    run_month = now.strftime("%Y-%m")
+    # Compute timestamps (UTC for database)
+    now_utc = datetime.now(timezone.utc)
+    run_month = now_utc.strftime("%Y-%m")
+    ingested_at = now_utc.isoformat()
+
+    # ET timezone for logging (UTC-5 for EST, UTC-4 for EDT)
+    from datetime import timedelta
+    # Simple ET conversion (doesn't handle DST perfectly, but good enough for logs)
+    now_et = now_utc - timedelta(hours=5)
 
     print(f"[START] Monthly scrape job triggered for {run_month}")
-    print(f"[INFO] Timestamp: {now.isoformat()}Z")
+    print(f"[INFO] Time: {now_et.strftime('%Y-%m-%d %I:%M:%S %p')} ET ({ingested_at} UTC)")
     print(f"[INFO] Database binding available: {'DB' in dir(env)}")
 
-    # Stage 3: Fetch and parse list pages
-    print(f"[STAGE 3] Starting: Fetching {len(LIST_PAGE_URLS)} list pages...")
-    books, stage3_errors = await fetch_list_pages()
+    try:
+        # Mark run as started in database
+        await insert_run_start(env, run_month)
 
-    print(f"[STAGE 3] Complete: {len(books)} unique books extracted")
-    if stage3_errors:
-        print(f"[WARNING] {len(stage3_errors)} pages failed:")
-        for error in stage3_errors:
-            print(f"  - {error}")
+        # Stage 3: Fetch and parse list pages
+        print(f"[STAGE 3] Starting: Fetching {len(LIST_PAGE_URLS)} list pages...")
+        books, stage3_errors = await fetch_list_pages()
 
-    # Stage 4: Fetch and parse book detail pages
-    stage4_errors = []
-    if books:
-        print(f"[STAGE 4] Starting: Fetching detail pages for {len(books)} books...")
-        books, stage4_errors = await fetch_detail_pages(books)
+        print(f"[STAGE 3] Complete: {len(books)} unique books extracted")
+        if stage3_errors:
+            print(f"[WARNING] {len(stage3_errors)} pages failed:")
+            for error in stage3_errors:
+                print(f"  - {error}")
 
-        # Count extraction success
-        with_summary = sum(1 for b in books.values() if b.get("summary"))
-        with_isbn = sum(1 for b in books.values() if b.get("isbn"))
-        print(f"[STAGE 4] Complete: {with_summary} with summary, {with_isbn} with ISBN")
+        # Stage 4: Fetch and parse book detail pages
+        stage4_errors = []
+        if books:
+            print(f"[STAGE 4] Starting: Fetching detail pages for {len(books)} books...")
+            books, stage4_errors = await fetch_detail_pages(books)
 
-        if stage4_errors:
-            print(f"[WARNING] {len(stage4_errors)} detail pages failed")
-    else:
-        print(f"[STAGE 4] Skipped: No books to fetch")
+            # Count extraction success
+            with_summary = sum(1 for b in books.values() if b.get("summary"))
+            with_isbn = sum(1 for b in books.values() if b.get("isbn"))
+            print(f"[STAGE 4] Complete: {with_summary} with summary, {with_isbn} with ISBN")
 
-    # Combine errors for Stage 5
-    all_errors = stage3_errors + stage4_errors
+            if stage4_errors:
+                print(f"[WARNING] {len(stage4_errors)} detail pages failed")
+        else:
+            print(f"[STAGE 4] Skipped: No books to fetch")
 
-    # TODO: Stage 5 - Persist snapshot to D1
+        # Stage 5: Persist snapshot to D1
+        if books:
+            print(f"[STAGE 5] Starting: Persisting {len(books)} books to D1...")
+            persisted_count = await persist_books(env, run_month, ingested_at, books)
+            print(f"[STAGE 5] Complete: Successfully persisted {persisted_count} books")
+        else:
+            print(f"[STAGE 5] Skipped: No books to persist")
 
-    print(f"[COMPLETE] Job finished for {run_month}")
+        # Combine all errors
+        all_errors = stage3_errors + stage4_errors
+
+        # Mark run as complete
+        status = 'error' if all_errors else 'success'
+        await update_run_status(env, run_month, status, all_errors)
+
+        end_time_et = datetime.now(timezone.utc) - timedelta(hours=5)
+        print(f"[COMPLETE] Monthly run finished for {run_month} with status: {status}")
+        print(f"[INFO] Completed at: {end_time_et.strftime('%Y-%m-%d %I:%M:%S %p')} ET")
+
+    except Exception as e:
+        # Handle catastrophic failures
+        print(f"[ERROR] Run failed with exception: {str(e)}")
+        try:
+            await update_run_status(env, run_month, 'error', [f"Catastrophic failure: {str(e)}"])
+        except:
+            print(f"[ERROR] Failed to update run status after exception")
+        raise
